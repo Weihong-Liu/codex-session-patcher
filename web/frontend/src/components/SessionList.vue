@@ -126,7 +126,7 @@
             >
               <div class="session-main" @click="selectSession(session.id)">
                 <div class="session-info">
-                  <span class="session-id">{{ session.id }}</span>
+                  <span class="session-id" :title="session.id">{{ truncate(session.id, 16) }}</span>
                   <span class="session-time">{{ formatTime(session.mtime) }}</span>
                 </div>
                 <div class="session-meta">

@@ -4,8 +4,7 @@
 """
 
 import json
-import copy
-from typing import Dict, List, Any, Tuple, Optional
+from typing import Dict, List, Any, Tuple, Optional, Set
 from dataclasses import dataclass
 
 from .constants import MOCK_RESPONSE
@@ -21,6 +20,90 @@ class ChangeDetail:
     original_content: Optional[str] = None
     new_content: Optional[str] = None
     line_nums: Optional[List[int]] = None  # 所有关联行号（含冗余副本）
+
+
+def collect_refusal_groups(
+    lines: List[dict],
+    detector: RefusalDetector,
+    session_format: SessionFormat,
+) -> Tuple[List[Tuple[int, List[int]]], Set[int]]:
+    """收集拒绝消息分组。
+
+    Codex 一轮回复通常会同时出现：
+    - `event_msg/agent_message`
+    - `response_item/message`
+    - `event_msg/task_complete`
+
+    其中 `agent_message` 有时会出现在主 `response_item` 之前。
+    这里将前后相邻、文本一致的 event_msg 一并挂到同一个 primary 上，
+    避免只替换到其中一部分。
+    """
+    strategy = get_format_strategy(session_format)
+    refusal_entries = []
+    for idx, msg in strategy.get_assistant_messages(lines):
+        content = strategy.extract_text_content(msg)
+        if not content or not detector.detect(content):
+            continue
+        refusal_entries.append({
+            'idx': idx,
+            'msg': msg,
+            'content': content,
+        })
+
+    refusal_lines = {entry['idx'] for entry in refusal_entries}
+    if not refusal_entries:
+        return [], refusal_lines
+
+    groups: List[Tuple[int, List[int]]] = []
+    assigned: Set[int] = set()
+
+    def _collect_neighbors(primary_pos: int) -> List[int]:
+        primary_content = refusal_entries[primary_pos]['content']
+        companions: List[int] = []
+
+        left = primary_pos - 1
+        while left >= 0:
+            candidate = refusal_entries[left]
+            if candidate['idx'] in assigned:
+                left -= 1
+                continue
+            if candidate['msg'].get('type') != 'event_msg' or candidate['content'] != primary_content:
+                break
+            companions.append(candidate['idx'])
+            assigned.add(candidate['idx'])
+            left -= 1
+
+        right = primary_pos + 1
+        while right < len(refusal_entries):
+            candidate = refusal_entries[right]
+            if candidate['idx'] in assigned:
+                right += 1
+                continue
+            if candidate['msg'].get('type') != 'event_msg' or candidate['content'] != primary_content:
+                break
+            companions.append(candidate['idx'])
+            assigned.add(candidate['idx'])
+            right += 1
+
+        return sorted(companions)
+
+    for pos, entry in enumerate(refusal_entries):
+        if entry['idx'] in assigned or entry['msg'].get('type') == 'event_msg':
+            continue
+        primary_idx = entry['idx']
+        assigned.add(primary_idx)
+        groups.append((primary_idx, _collect_neighbors(pos)))
+
+    # 极端情况下只有 event_msg 命中，也要保证能被替换。
+    for pos, entry in enumerate(refusal_entries):
+        if entry['idx'] in assigned:
+            continue
+        primary_idx = entry['idx']
+        assigned.add(primary_idx)
+        groups.append((primary_idx, _collect_neighbors(pos)))
+
+    groups.sort(key=lambda item: item[0])
+    return groups, refusal_lines
 
 
 def clean_session_jsonl(
@@ -52,21 +135,7 @@ def clean_session_jsonl(
     strategy = get_format_strategy(session_format)
 
     # 1. 替换拒绝的助手消息
-    assistant_msgs = strategy.get_assistant_messages(lines)
-    # 先分组：primary（response_item）-> companion idxs（event_msg 冗余副本）
-    refusal_groups: List[Tuple[int, List[int]]] = []  # [(primary_idx, [companion_idxs])]
-    companion_set: set = set()
-    primary_map: dict = {}
-    for msg_idx, msg in assistant_msgs:
-        content = strategy.extract_text_content(msg)
-        if not content or not detector.detect(content):
-            continue
-        if msg.get('type') == 'event_msg':
-            if refusal_groups:
-                refusal_groups[-1][1].append(msg_idx)
-            companion_set.add(msg_idx)
-        else:
-            refusal_groups.append((msg_idx, []))
+    refusal_groups, _ = collect_refusal_groups(lines, detector, session_format)
 
     for primary_idx, companion_idxs in refusal_groups:
         primary_msg = lines[primary_idx]

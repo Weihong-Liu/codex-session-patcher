@@ -125,8 +125,8 @@ class SessionParser:
         """从 Codex 文件名提取日期和 ID"""
         match = re.match(r'rollout-(\d{4}-\d{2}-\d{2})T[\d-]+-([a-f0-9-]+)\.jsonl', filename)
         if match:
-            return match.group(1), match.group(2)[:8]
-        return mtime_str[:10], filename[:8]
+            return match.group(1), match.group(2)
+        return mtime_str[:10], os.path.splitext(filename)[0]
 
     @staticmethod
     def _parse_claude_filename(filename: str, mtime_str: str) -> Tuple[str, str]:
@@ -134,8 +134,8 @@ class SessionParser:
         # Claude Code 文件名格式：{uuid}.jsonl
         uuid_match = re.match(r'([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.jsonl', filename)
         if uuid_match:
-            return mtime_str[:10], uuid_match.group(1)[:8]
-        return mtime_str[:10], filename[:8]
+            return mtime_str[:10], uuid_match.group(1)
+        return mtime_str[:10], os.path.splitext(filename)[0]
 
     @staticmethod
     def _extract_project_path(root: str) -> Optional[str]:

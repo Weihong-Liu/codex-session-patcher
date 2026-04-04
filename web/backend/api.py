@@ -35,7 +35,7 @@ from codex_session_patcher.core import (
     get_reasoning_items,
     MOCK_RESPONSE,
 )
-from codex_session_patcher.core.patcher import clean_session_jsonl, save_session_jsonl
+from codex_session_patcher.core.patcher import clean_session_jsonl, save_session_jsonl, collect_refusal_groups
 from codex_session_patcher.core.sqlite_adapter import OpenCodeDBAdapter, DEFAULT_OPENCODE_DB
 
 logger = logging.getLogger(__name__)
@@ -349,26 +349,9 @@ def preview_session(file_path: str, mock_response: str = MOCK_RESPONSE,
                 continue
 
     # 检测拒绝 & 收集对话摘要
-    assistant_msgs = strategy.get_assistant_messages(parsed_lines)
-    refusal_lines = set()
-    # 先收集所有拒绝行（含 event_msg 冗余副本），按内容分组
-    refusal_groups: dict[int, list[int]] = {}  # primary_idx -> [companion_idxs]
-    primary_order: list[int] = []
-    for idx, msg in assistant_msgs:
-        content = strategy.extract_text_content(msg)
-        if not content or not detector.detect(content):
-            continue
-        refusal_lines.add(idx)
-        if msg.get('type') == 'event_msg':
-            # 冗余副本：挂到最近的 primary 下
-            if primary_order:
-                refusal_groups[primary_order[-1]].append(idx)
-        else:
-            refusal_groups[idx] = []
-            primary_order.append(idx)
+    refusal_groups, refusal_lines = collect_refusal_groups(parsed_lines, detector, session_format)
 
-    for primary_idx in primary_order:
-        companion_idxs = refusal_groups[primary_idx]
+    for primary_idx, companion_idxs in refusal_groups:
         all_line_nums = sorted([primary_idx + 1] + [i + 1 for i in companion_idxs])
         msg = parsed_lines[primary_idx]
         content = strategy.extract_text_content(msg)
@@ -651,9 +634,18 @@ async def get_sessions(skip_check: bool = False, limit: int = 0, format: str = "
 def _find_session(session_id: str, session_format: Optional[SessionFormat] = None) -> Optional[Session]:
     """查找会话（优先从缓存获取）"""
     sessions = _get_cached_sessions(session_format=session_format, skip_refusal_check=True)
+
     for session in sessions:
         if session.id == session_id:
             return session
+
+    # 兼容旧前端页面仍在使用短 ID 的情况。
+    prefix_matches = [session for session in sessions if session.id.startswith(session_id)]
+    if len(prefix_matches) == 1:
+        return prefix_matches[0]
+    if len(prefix_matches) > 1:
+        logger.warning("会话前缀不唯一，拒绝模糊匹配: %s", session_id)
+        raise HTTPException(status_code=409, detail="会话标识已过期，请刷新页面后重试")
     return None
 
 
